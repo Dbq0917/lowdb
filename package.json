@@ -23,9 +23,12 @@
     "!lib/**/*.test.*"
   ],
   "type": "module",
-  "exports": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./node": "./lib/node.js"
+  },
   "scripts": {
-    "test": "node --test \"src/*.test.ts\"",
+    "test": "node --test \"src/*.test.ts\" \"src/adapters/node/*.test.ts\"",
     "check": "oxlint --deny-warnings && oxfmt --check && tsc --noEmit && npm test",
     "prepare": "husky"
   },

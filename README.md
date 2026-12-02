@@ -184,6 +184,37 @@ What v8 does better:
 - **No half-applied changes**: in v7, a failed `update` left `db.data` half changed. In v8, nothing changes.
 - **One API**: `open`, instead of sync and async classes, presets and adapters.
 
+## Crash-safe JSON file adapters
+
+For a store that keeps one JSON document (`db.json`) rather than a JSONL log,
+the `lowdb/node` entry ships the classic text/data/JSON adapters with the
+recovery rules a power cut or a Windows editor require:
+
+```js
+import { JSONFileSync } from "lowdb/node";
+
+const adapter = new JSONFileSync("db.json");
+const data = adapter.read() ?? { posts: [] };
+data.posts.push({ title: "Write docs" });
+adapter.write(data);
+```
+
+- Writes stage the full document in `db.json.tmp` and force it to disk, copy
+  the current main to `db.json.bak`, then rename the temp over the main: the
+  main is never truncated in place and the previous version is always kept.
+- Reads strip a leading UTF-8 BOM (added by Notepad) before parsing.
+- If the main is truncated or otherwise unparsable, the previous version in
+  `db.json.bak` is restored over it; if only an orphan `db.json.tmp` remains,
+  that temp is promoted to the main file.
+- A healthy main is returned as-is and is never covered by an older backup or
+  temp. When every copy is invalid, `read()` throws instead of returning
+  `null`, so default data can never silently overwrite the store.
+
+`TextFileSync` and `TextFile` implement the file mechanics and accept an
+optional `validate(text)` check (for example `JSON.parse`); `DataFileSync` and
+`JSONFileSync` wire parsing on top. The truncated-tail fallback, orphan-temp
+recovery and BOM cases are covered in `src/adapters/node/TextFile.test.ts`.
+
 ## Limits
 
 - One process per file. A second one is detected at its next write, not prevented.
