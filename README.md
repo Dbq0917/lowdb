@@ -205,7 +205,7 @@ What v8 does better:
 
 ## Limits
 
-- One process per file. A second one is detected at its next write, not prevented.
+- One process per file. A second writer or a hand edit to the file is detected before the next write: besides the inode and size, the file's sha256 content fingerprint is compared with the bytes the open db last read or wrote, so an equal-length edit (for example changing `2` to `9`) is caught even though the byte count is unchanged. The refused update is rolled back and nothing is appended to the file.
 - All the data is in memory.
 
 If you need queries, large data or several processes, use SQLite.

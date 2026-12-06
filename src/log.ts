@@ -21,6 +21,7 @@ import {
   truncateSync,
   writeFileSync,
 } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
 import path from "node:path";
 
 // The files held by a Log
@@ -67,6 +68,11 @@ export class Log {
   #size = 0;
   #snapshotBytes = 0;
   #closed = false;
+  // Fingerprint of the exact bytes this Log last read or wrote. The inode and
+  // size checks alone miss an edit that replaces one digit with another and
+  // keeps the file the same length, so every pre-write check compares this.
+  #digest: Buffer | undefined;
+  #hasher: ReturnType<typeof createHash> | undefined;
 
   /** `file` is an absolute path. Throws if a Log already holds it. */
   constructor(file: string) {
@@ -100,6 +106,7 @@ export class Log {
     try {
       const buf = readFileSync(this.file);
       this.#size = buf.length;
+      this.#remember(buf);
       return buf;
     } catch (e) {
       if (code(e) === "ENOENT") return undefined;
@@ -116,6 +123,9 @@ export class Log {
     if (end < this.#size) truncateSync(this.file, end);
     this.#openFd();
     this.#snapshotBytes = snapshotBytes;
+    // The file may have just been trimmed of a damaged tail: fingerprint the
+    // bytes that are on disk now, before the optional newline is appended
+    this.#remember(readFileSync(this.file));
     if (unterminated) {
       this.append("\n");
       // The first line was the unterminated one
@@ -144,6 +154,7 @@ export class Log {
       throw e;
     }
     this.#size += buf.length;
+    this.#rememberAppended(buf);
   }
 
   /** Atomically replaces the content of the file, or creates the file */
@@ -184,6 +195,7 @@ export class Log {
     }
     fsyncDir(path.dirname(this.file));
     this.#snapshotBytes = buf.length;
+    this.#remember(buf);
   }
 
   /** Releases the file */
@@ -197,8 +209,28 @@ export class Log {
     held.delete(this.file);
   }
 
+  // The sha256 of the file as it is on disk right now
+  #diskDigest(): Buffer {
+    return createHash("sha256").update(readFileSync(this.file)).digest();
+  }
+
+  // Makes `buf` the known-good content, resetting the running fingerprint
+  #remember(buf: Buffer): void {
+    this.#hasher = createHash("sha256").update(buf);
+    this.#digest = this.#hasher.copy().digest();
+  }
+
+  // Extends the known-good content with bytes this instance just wrote
+  #rememberAppended(buf: Buffer): void {
+    this.#hasher ??= createHash("sha256");
+    this.#hasher.update(buf);
+    this.#digest = this.#hasher.copy().digest();
+  }
+
   // Detects another writer (second process, manual edit, file replaced)
-  // before it can make this instance and the file diverge
+  // before it can make this instance and the file diverge. Inode and size are
+  // the fast checks; the content checksum catches an equal-length edit, which
+  // leaves both unchanged.
   #assertUnchanged(): void {
     let stat;
     try {
@@ -209,11 +241,29 @@ export class Log {
         { cause: e },
       );
     }
-    // The file only grows by this instance's appends, so its size is enough
+    // This instance only appends to the file, so a different inode or size
+    // means someone else wrote it; the digest below covers equal-length edits
     if (stat.ino !== this.#ino || stat.size !== this.#size) {
       throw new Error(
         `lowdb: ${this.file} was changed by something else while open. Only one process may have it open. Close this db and open it again to reload.`,
       );
+    }
+    const expected = this.#digest;
+    if (expected !== undefined) {
+      let actual: Buffer;
+      try {
+        actual = this.#diskDigest();
+      } catch (e) {
+        throw new Error(
+          `lowdb: cannot access ${this.file} (${code(e)}). Was it moved or deleted while open?`,
+          { cause: e },
+        );
+      }
+      if (!timingSafeEqual(actual, expected)) {
+        throw new Error(
+          `lowdb: ${this.file} was changed by something else while open: its content checksum (sha256) no longer matches the bytes this db last read or wrote. A hand edit that keeps the same byte length (for example 2 changed to 9) changes the checksum too and is stopped here, before the next write. Only one process may have it open. Close this db and open it again to reload.`,
+        );
+      }
     }
   }
 
